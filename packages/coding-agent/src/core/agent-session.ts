@@ -154,6 +154,8 @@ import {
 	validateGoalBudget,
 	validateGoalObjective,
 } from "./goals.js";
+import type { HistorySearchResult, HistorySearchScope } from "./history-search/index.js";
+import type { HistorySearchController } from "./history-search-controller.js";
 import type { HostRequestHandlers, KernelSentAgentMessage } from "./kernel/index.js";
 import { type RestoreResult, snapshotPathIn } from "./kernel/state-snapshot.js";
 import type { McpManager } from "./mcp/mcp-manager.js";
@@ -266,6 +268,50 @@ import { SERPER_CREDENTIAL_ID, SERPER_ENV_VAR, WEBSEARCH_SKILL_NAME } from "./we
 export type { GoalState, GoalStatus } from "./goals.js";
 export type { SessionStats } from "./session-stats.js";
 export { type ParsedSkillBlock, parseSkillBlock } from "./skill-blocks.js";
+
+export const HISTORY_SEARCH_SKILL_NAME = "history-search";
+
+export interface NormalizedHistorySearchParams {
+	query: string;
+	limit: number;
+	scope: HistorySearchScope;
+	targets?: string[];
+}
+
+export function normalizeHistorySearchParams(payload: Record<string, unknown>): NormalizedHistorySearchParams {
+	if (typeof payload.query !== "string") {
+		throw new Error("history_search.search query must be a string");
+	}
+	let limit = 10;
+	if (payload.limit !== undefined) {
+		if (typeof payload.limit !== "number" || !Number.isInteger(payload.limit)) {
+			throw new Error("history_search.search limit must be an integer when provided");
+		}
+		if (payload.limit < 1 || payload.limit > 50) {
+			throw new Error("history_search.search limit must be between 1 and 50");
+		}
+		limit = payload.limit;
+	}
+	let scope: HistorySearchScope = "family";
+	if (payload.scope !== undefined) {
+		if (payload.scope !== "self" && payload.scope !== "family") {
+			throw new Error('history_search.search scope must be "self" or "family"');
+		}
+		scope = payload.scope;
+	}
+	let targets: string[] | undefined;
+	if (payload.targets !== undefined) {
+		if (!Array.isArray(payload.targets)) {
+			throw new Error("history_search.search targets must be an array of strings when provided");
+		}
+		if (payload.targets.some((target) => typeof target !== "string" || target.length === 0)) {
+			throw new Error("history_search.search targets must be non-empty strings");
+		}
+		// An empty array means unset: scope applies.
+		targets = payload.targets.length > 0 ? [...payload.targets] : undefined;
+	}
+	return { query: payload.query, limit, scope, targets };
+}
 
 export type RlmChildAgentStatus = "queued" | "running" | "done" | "error" | "cancelled";
 
@@ -396,6 +442,12 @@ export interface AgentSessionConfig {
 	includeGoals?: boolean;
 	agentMessageController?: AgentSessionMessageController;
 	agentObserveController?: AgentObserveController;
+	/**
+	 * Optional host-side controller for the bundled history-search Python skill
+	 * and pi.searchHistory. When omitted, history_search.* host requests are
+	 * unavailable.
+	 */
+	historySearchController?: HistorySearchController;
 	/**
 	 * Whether the bundled compact skill and its compact.* host handlers are
 	 * available to the model. Default: the compaction.agentCallable setting.
@@ -1078,6 +1130,7 @@ export class AgentSession {
 	private _rlmHeartbeatController?: AgentRlmHeartbeatController;
 	private _agentMessageController?: AgentSessionMessageController;
 	private _agentObserveController?: AgentObserveController;
+	private _historySearchController?: HistorySearchController;
 	private _mcpManager?: McpManager;
 	private _baseToolsOverride?: Record<string, AgentTool>;
 	private _sessionStartEvent: SessionStartEvent;
@@ -1189,6 +1242,7 @@ export class AgentSession {
 		this._rlmHeartbeatController = config.rlmHeartbeatController;
 		this._agentMessageController = config.agentMessageController;
 		this._agentObserveController = config.agentObserveController;
+		this._historySearchController = config.historySearchController;
 		this._mcpManager = config.mcpManager;
 		this._baseToolsOverride = config.baseToolsOverride;
 		this._sessionStartEvent = config.sessionStartEvent ?? { type: "session_start", reason: "startup" };
@@ -3064,6 +3118,18 @@ export class AgentSession {
 			default:
 				throw new Error(`unknown agent observe request type "${type}"`);
 		}
+	}
+
+	handleHistorySearchHostRequest(type: string, payload: Record<string, unknown> = {}): Promise<HistorySearchResult> {
+		const controller = this._historySearchController;
+		if (!controller) {
+			throw new Error("history search is not available in this session");
+		}
+		if (type !== "history_search.search") {
+			throw new Error(`unknown history search request type "${type}"`);
+		}
+		const { query, limit, scope, targets } = normalizeHistorySearchParams(payload);
+		return controller.search({ query, limit, scope, targets });
 	}
 
 	private _createGoalFromHost(objective: string, tokenBudget: number | undefined): GoalState {
@@ -8276,6 +8342,12 @@ export class AgentSession {
 				},
 				getThinkingLevel: () => this.thinkingLevel,
 				setThinkingLevel: (level) => this.setThinkingLevel(level),
+				searchHistory: (options) => {
+					if (!this._historySearchController) {
+						throw new Error("history search is not available in this session");
+					}
+					return this._historySearchController.search(options);
+				},
 			},
 			{
 				getModel: () => this.model,
@@ -8531,6 +8603,9 @@ export class AgentSession {
 		if (!this._agentObserveController) {
 			skills = skills.filter((skill) => skill.name !== AGENT_OBSERVE_SKILL_NAME);
 		}
+		if (!this._historySearchController) {
+			skills = skills.filter((skill) => skill.name !== HISTORY_SEARCH_SKILL_NAME);
+		}
 		if (!this._agentObserveController || !this._rlmHeartbeatController) {
 			skills = skills.filter((skill) => skill.name !== ORCHESTRATION_HEARTBEAT_SKILL_NAME);
 		}
@@ -8634,6 +8709,13 @@ export class AgentSession {
 						}) as AgentObserveRecentMessagesResult,
 				}),
 			);
+		}
+		if (this._historySearchController) {
+			handlers["history_search.search"] = async (payload) =>
+				(await this.handleHistorySearchHostRequest("history_search.search", payload)) as unknown as Record<
+					string,
+					unknown
+				>;
 		}
 		if (this._mcpManager) {
 			Object.assign(handlers, this._mcpManager.hostHandlers());

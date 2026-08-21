@@ -708,6 +708,7 @@ export function resolveRuntimeSessionOptions(
 		rlmHeartbeatController: runtimeSessionOptions?.rlmHeartbeatController,
 		agentMessageController: runtimeSessionOptions?.agentMessageController,
 		agentObserveController: runtimeSessionOptions?.agentObserveController,
+		historySearchController: runtimeSessionOptions?.historySearchController,
 		autonomous:
 			(runtimeSessionOptions?.rlmDepth ?? 0) > 0
 				? mergeAutonomousConfig(sessionOptions.autonomous, { ...runtimeSessionOptions?.autonomous, enabled: false })

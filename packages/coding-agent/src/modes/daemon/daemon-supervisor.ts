@@ -200,6 +200,7 @@ const DAEMON_COMMAND_TYPES: ReadonlySet<string> = new Set([
 	"get_commands",
 	"get_resource_snapshot",
 	"get_model_catalog",
+	"search_history",
 	"get_available_models",
 	"get_queue",
 	"mutate_queued_message",

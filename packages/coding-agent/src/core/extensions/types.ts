@@ -46,6 +46,7 @@ import type { CompactionPreparation, CompactionResult } from "../compaction/inde
 import type { EventBus } from "../event-bus.js";
 import type { ExecOptions, ExecResult } from "../exec.js";
 import type { ReadonlyFooterDataProvider } from "../footer-data-provider.js";
+import type { HistorySearchResult, HistorySearchScope } from "../history-search/index.js";
 import type { KeybindingsManager } from "../keybindings.js";
 import type { CustomMessage } from "../messages.js";
 import type { ModelRegistry } from "../model-registry.js";
@@ -1056,6 +1057,14 @@ export interface ExtensionAPI {
 	/** Execute a shell command. */
 	exec(command: string, args: string[], options?: ExecOptions): Promise<ExecResult>;
 
+	/** Search conversation history across this session and its family. */
+	searchHistory(options: {
+		query: string;
+		limit?: number;
+		scope?: HistorySearchScope;
+		targets?: string[];
+	}): Promise<HistorySearchResult>;
+
 	/** Get the list of currently active tool names. */
 	getActiveTools(): string[];
 
@@ -1320,6 +1329,12 @@ export interface ExtensionActions {
 	setModel: SetModelHandler;
 	getThinkingLevel: GetThinkingLevelHandler;
 	setThinkingLevel: SetThinkingLevelHandler;
+	searchHistory: (options: {
+		query: string;
+		limit?: number;
+		scope?: HistorySearchScope;
+		targets?: string[];
+	}) => Promise<HistorySearchResult>;
 }
 
 /**

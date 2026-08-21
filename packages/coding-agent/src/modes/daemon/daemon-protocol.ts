@@ -17,6 +17,7 @@ import type {
 	AgentHeartbeatUpdateAction,
 } from "../../core/cron-jobs.js";
 import type { InputSource } from "../../core/extensions/types.js";
+import type { HistorySearchScope } from "../../core/history-search/index.js";
 import type { CustomMessage } from "../../core/messages.js";
 import type { QueuedMessageLane, QueuedMessageMutation } from "../../core/session-action-store.js";
 import type { SessionCwdIssue } from "../../core/session-cwd.js";
@@ -60,8 +61,9 @@ export const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION = 7;
 // Revision 14 carries the client's monotonic telemetry opt-out on attach and reattach.
 // Revision 15 adds the mutate_queued_message command and queue_message_mutation capability.
 // Revision 16 adds the "stopping" workerState and stops reporting disconnected workers as "ready".
-export const DAEMON_SCHEMA_REVISION = 16;
-export const DAEMON_SCHEMA_ID = "protocol-7-schema-16-1bcb9e7f1a49";
+// Revision 17 adds the search_history command and history_search capability.
+export const DAEMON_SCHEMA_REVISION = 17;
+export const DAEMON_SCHEMA_ID = "protocol-7-schema-17-bae91a51c033";
 
 export type DaemonProtocolName = typeof DAEMON_PROTOCOL_NAME;
 export type DaemonProtocolVersion = number;
@@ -100,7 +102,10 @@ export type DaemonServerCapability =
 	| "transient_bash"
 	| "session_input_admission"
 	| "prompt_admission_cancellation"
-	| "queue_message_mutation";
+	| "queue_message_mutation"
+	// The daemon honors search_history (semantic + BM25 history search over
+	// family-reachable sessions). Clients must check before sending.
+	| "history_search";
 
 export type DaemonReplayStatus = "complete" | "partial" | "unavailable";
 
@@ -139,6 +144,7 @@ export const DAEMON_DEFAULT_SERVER_CAPABILITIES: readonly DaemonServerCapability
 	"session_input_admission",
 	"prompt_admission_cancellation",
 	"queue_message_mutation",
+	"history_search",
 ];
 
 export interface DaemonRuntimeIdentity {
@@ -511,6 +517,16 @@ export type DaemonCommand =
 	| { id?: string; type: "get_commands"; activeSessionId: string }
 	| { id?: string; type: "get_resource_snapshot"; activeSessionId: string }
 	| { id?: string; type: "get_model_catalog"; activeSessionId: string }
+	| {
+			id?: string;
+			type: "search_history";
+			activeSessionId: string;
+			query: string;
+			limit?: number;
+			scope?: HistorySearchScope;
+			/** Explicit agent/session selectors; when present, overrides scope. */
+			targets?: string[];
+	  }
 	| { id?: string; type: "get_available_models"; activeSessionId: string }
 	| { id?: string; type: "get_queue"; activeSessionId: string }
 	| {
@@ -694,6 +710,7 @@ export const DAEMON_COMMAND_COMPATIBILITY = {
 	get_commands: LEGACY_DAEMON_COMMAND,
 	get_resource_snapshot: LEGACY_DAEMON_COMMAND,
 	get_model_catalog: { minProtocol: 7, capability: "model_catalog" },
+	search_history: { minProtocol: 7, capability: "history_search" },
 	get_available_models: LEGACY_DAEMON_COMMAND,
 	get_queue: LEGACY_DAEMON_COMMAND,
 	mutate_queued_message: { minProtocol: 7, minSchemaRevision: 15, capability: "queue_message_mutation" },
@@ -1057,6 +1074,7 @@ const READ_ONLY_DAEMON_COMMANDS: ReadonlySet<DaemonCommand["type"]> = new Set([
 	"get_system_prompt",
 	"get_rlm_max_depth_status",
 	"get_tool_definition",
+	"search_history",
 ]);
 
 export function isDaemonMutatingCommand(command: Pick<DaemonCommand, "type">): boolean {
