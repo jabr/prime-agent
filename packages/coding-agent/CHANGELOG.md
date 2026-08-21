@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Added history search over agent conversation history, fusing BM25 and static-embedding semantic ranking with RRF; available to extensions via `pi.searchHistory`, to kernel agents via the `history_search` skill, and over the daemon as a capability-gated `search_history` command with self/family scope and explicit target selectors.
+
 ## [0.7.4] - 2026-08-19
 
 - Fixed model searches ranking stronger matches ahead of weaker signed-in matches while preferring signed-in providers for equivalent results ([#539](https://github.com/PrimeIntellect-ai/prime-agent/pull/539) by [@eliebak](https://github.com/eliebak)).

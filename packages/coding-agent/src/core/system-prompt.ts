@@ -134,6 +134,7 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 			includeRefineExamples: hasRefineSkill,
 			hasAgentMessage: visiblePythonSkillNames.has("agent_message"),
 			hasAgentObserve: visiblePythonSkillNames.has("agent_observe"),
+			hasHistorySearch: visiblePythonSkillNames.has("history_search"),
 		})}`;
 	}
 

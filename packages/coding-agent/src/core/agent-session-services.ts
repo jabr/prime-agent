@@ -11,6 +11,7 @@ import type { AgentAutonomousConfig } from "./autonomous.js";
 import type { AgentRlmHeartbeatController } from "./cron-jobs.js";
 import { createHerdrAgentStateExtension } from "./extensions/builtin/herdr-agent-state.js";
 import type { SessionStartEvent, ToolDefinition } from "./extensions/index.js";
+import type { HistorySearchController } from "./history-search-controller.js";
 import { McpManager } from "./mcp/mcp-manager.js";
 import { ModelRegistry } from "./model-registry.js";
 import { DefaultResourceLoader, type DefaultResourceLoaderOptions, type ResourceLoader } from "./resource-loader.js";
@@ -57,6 +58,7 @@ export interface AgentSessionCreationOptions {
 	includeCompactSkill?: boolean;
 	agentMessageController?: AgentSessionMessageController;
 	agentObserveController?: AgentObserveController;
+	historySearchController?: HistorySearchController;
 	rlmDepth?: number;
 	rlmMaxDepth?: number;
 	rlmSessionDir?: string;
@@ -246,6 +248,7 @@ export async function createAgentSessionFromServices(
 		includeCompactSkill: options.includeCompactSkill,
 		agentMessageController: options.agentMessageController,
 		agentObserveController: options.agentObserveController,
+		historySearchController: options.historySearchController,
 		rlmDepth: options.rlmDepth,
 		rlmMaxDepth: options.rlmMaxDepth,
 		rlmSessionDir: options.rlmSessionDir,

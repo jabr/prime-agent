@@ -8,10 +8,12 @@
 
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import type { Dirent } from "node:fs";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { type Api, getLogger, type Model } from "@earendil-works/pi-ai";
 import { createCliSubprocessEnv, createCliSubprocessLaunchSpec } from "../../cli/subprocess-launch.js";
 import {
@@ -88,6 +90,16 @@ import {
 	resolveHeartbeatStreamingBehavior,
 	shouldDeferHeartbeatCronJob,
 } from "../../core/cron-jobs.js";
+import { loadEmbeddingTable } from "../../core/history-search/embeddings.js";
+import {
+	chunksFromMessages,
+	createHistorySearchIndex,
+	type HistorySearchChunk,
+	type HistorySearchIndex,
+	type HistorySearchResult,
+	type HistorySearchScope,
+} from "../../core/history-search/index.js";
+import type { HistorySearchController } from "../../core/history-search-controller.js";
 import { ORPHAN_PROCESS_JOURNAL_ENV } from "../../core/orphan-process-journal.js";
 import { PromptAdmissionCancelledError, waitForPromptAdmission } from "../../core/prompt-admission.js";
 import type { CreateRlmSubagentRuntimeOptions, SubagentRuntimeHost } from "../../core/rlm-runtime.js";
@@ -99,7 +111,9 @@ import {
 import { deleteSessionArtifacts, deleteSessionFile } from "../../core/session-file-actions.js";
 import { acquireSessionLease, canonicalSessionPath, type SessionLease } from "../../core/session-lease.js";
 import {
+	type FileEntry,
 	getSessionArtifactPathForFile,
+	loadEntriesFromFileAsync,
 	readSessionInfo,
 	resolveSessionRlmDepth,
 	type SessionInfo,
@@ -329,6 +343,7 @@ const DAEMON_COMMAND_TYPES: ReadonlySet<string> = new Set([
 	"get_last_assistant_text",
 	"get_system_prompt",
 	"get_tool_definition",
+	"search_history",
 	"set_session_entry_label",
 	"extension_ui_response",
 	"prepare_update_restart",
@@ -442,6 +457,53 @@ type PassiveRlmSubagent = PassiveRlmRoot & {
 class RuntimeOpenCancelledError extends Error {}
 class BoundSessionUnavailableError extends Error {}
 
+const HISTORY_SEARCH_MAX_SESSION_FILE_BYTES = 128 * 1024 * 1024;
+
+function normalizeHistorySearchLimit(limit: number | undefined): number {
+	if (limit === undefined) return 10;
+	if (!Number.isInteger(limit)) {
+		throw new Error("history search limit must be an integer when provided");
+	}
+	if (limit < 1 || limit > 50) {
+		throw new Error("history search limit must be between 1 and 50");
+	}
+	return limit;
+}
+
+function requireHistorySearchSessionId(state: ActiveSessionState): string {
+	const sessionId = state.runtime.session.sessionId;
+	if (!sessionId) {
+		throw new Error("History search session has no id");
+	}
+	return sessionId;
+}
+
+/** Mirror persisted session entries into AgentMessage shapes for chunking. */
+function historySearchChunksFromEntries(
+	entries: FileEntry[],
+	sessionId: string,
+	sessionPath: string,
+): HistorySearchChunk[] {
+	const messages: AgentMessage[] = [];
+	let sessionName: string | undefined;
+	for (const entry of entries) {
+		if (entry.type === "session_info" && entry.name) {
+			sessionName = entry.name;
+		} else if (entry.type === "message") {
+			messages.push(entry.message);
+		} else if (entry.type === "custom_message") {
+			messages.push({
+				role: "custom",
+				customType: entry.customType,
+				content: entry.content,
+				display: entry.display,
+				timestamp: Date.parse(entry.timestamp),
+			});
+		}
+	}
+	return chunksFromMessages(messages, sessionId, sessionPath, sessionName);
+}
+
 export async function runDaemonMode(options: DaemonModeOptions): Promise<never> {
 	const socketPath = normalizeSocketPath(options.socketPath ?? defaultDaemonSocketPath());
 	const daemon = new AgentDaemon(socketPath, options);
@@ -550,6 +612,11 @@ export class AgentDaemon {
 	private rlmSpawnLedgerInstance?: RlmSpawnLedger;
 	/** In-flight admission spawn appends, awaited (and consumed) by createRlmSubagentRuntime. */
 	private readonly pendingRlmSpawnAppends = new Map<string, Promise<void>>();
+	private historySearchIndexPromise?: Promise<HistorySearchIndex>;
+	/** Resident sessions mirrored into the history search index, keyed by activeSessionId. */
+	private readonly historySearchResidentCounts = new Map<string, { sessionId: string; messageCount: number }>();
+	/** Saved session files parsed into the index, keyed by path, with mtime/size staleness fingerprints. */
+	private readonly historySearchFileMtimes = new Map<string, { mtimeMs: number; size: number }>();
 
 	constructor(
 		private readonly socketPath: string,
@@ -1718,6 +1785,7 @@ export class AgentDaemon {
 						},
 						agentMessageController: this.createAgentMessageController(() => stateRef),
 						agentObserveController: this.createAgentObserveController(() => stateRef),
+						historySearchController: this.createHistorySearchController(() => stateRef),
 					},
 				}),
 			);
@@ -2588,6 +2656,7 @@ export class AgentDaemon {
 					includeCompactSkill: options.includeCompactSkill,
 					agentMessageController: this.createAgentMessageController(() => stateRef),
 					agentObserveController: this.createAgentObserveController(() => stateRef),
+					historySearchController: this.createHistorySearchController(() => stateRef),
 					rlmHeartbeatController: {
 						listRlmHeartbeats: (listOptions) => {
 							if (!stateRef) {
@@ -3008,6 +3077,7 @@ export class AgentDaemon {
 						...(rehydratedModel ? { model: rehydratedModel } : {}),
 						agentMessageController: this.createAgentMessageController(() => stateRef),
 						agentObserveController: this.createAgentObserveController(() => stateRef),
+						historySearchController: this.createHistorySearchController(() => stateRef),
 						rlmHeartbeatController: {
 							listRlmHeartbeats: (listOptions) => {
 								if (!stateRef) {
@@ -3269,6 +3339,227 @@ export class AgentDaemon {
 					}
 				: {}),
 		};
+	}
+
+	private createHistorySearchController(
+		getCurrentState: () => ActiveSessionState | undefined,
+	): HistorySearchController {
+		const requireCurrentState = () => {
+			const current = getCurrentState();
+			if (!current) {
+				throw new Error("History search state is not ready for this session yet");
+			}
+			return current;
+		};
+		return {
+			search: (input) => this.searchSessionHistory(requireCurrentState(), input),
+		};
+	}
+
+	private async searchSessionHistory(
+		currentState: ActiveSessionState,
+		input: { query: string; limit?: number; scope?: HistorySearchScope; targets?: string[] },
+	): Promise<HistorySearchResult> {
+		const limit = normalizeHistorySearchLimit(input.limit);
+		const index = await this.refreshHistorySearchIndex();
+		const reachable =
+			input.targets && input.targets.length > 0
+				? await this.resolveHistorySearchTargetSessionIds(currentState, input.targets)
+				: await this.reachableHistorySearchSessionIds(currentState, input.scope ?? "family");
+		return index.search(input.query, limit, (chunk) => reachable.has(chunk.sessionId));
+	}
+
+	/** Explicit selectors override scope; every selector must resolve and stay family-reachable. */
+	private async resolveHistorySearchTargetSessionIds(
+		currentState: ActiveSessionState,
+		targets: readonly string[],
+	): Promise<Set<string>> {
+		const resolved = new Set<string>();
+		for (const target of targets) {
+			resolved.add(await this.resolveHistorySearchTargetSessionId(currentState, target));
+		}
+		return resolved;
+	}
+
+	private async resolveHistorySearchTargetSessionId(
+		currentState: ActiveSessionState,
+		target: string,
+	): Promise<string> {
+		let state: ActiveSessionState;
+		try {
+			state = this.getBoundSessionState(target);
+		} catch (error) {
+			if (error instanceof BoundSessionUnavailableError) {
+				return this.requireReachableHistorySearchSessionId(currentState, target, this.getSessionState(target));
+			}
+			if (error instanceof AmbiguousActiveSessionError) {
+				return this.requireReachableHistorySearchSessionId(
+					currentState,
+					target,
+					this.resolveAgentFamilySessionName(currentState, target, error),
+				);
+			}
+			const passive = await this.findPassiveRlmSubagent(target);
+			if (!passive) {
+				throw new Error(`History search target "${target}" is unknown`);
+			}
+			assertAgentFamilyReach(this.agentFamilyEntry(currentState), this.passiveAgentFamilyEntry(passive));
+			return passive.info.id;
+		}
+		return this.requireReachableHistorySearchSessionId(currentState, target, state);
+	}
+
+	private requireReachableHistorySearchSessionId(
+		currentState: ActiveSessionState,
+		target: string,
+		targetState: ActiveSessionState,
+	): string {
+		try {
+			this.assertAgentFamilyReachable(currentState, targetState);
+		} catch (error) {
+			if (error instanceof Error && error.message === AGENT_FAMILY_REACH_ERROR) {
+				throw new Error(`History search target "${target}" is not reachable from this session`);
+			}
+			throw error;
+		}
+		return requireHistorySearchSessionId(targetState);
+	}
+
+	private async reachableHistorySearchSessionIds(
+		currentState: ActiveSessionState,
+		scope: HistorySearchScope,
+	): Promise<Set<string>> {
+		const currentSessionId = currentState.runtime.session.sessionId;
+		if (scope === "self") {
+			return new Set(currentSessionId ? [currentSessionId] : []);
+		}
+		const reachable = new Set<string>();
+		for (const state of this.listTargetableSessionStates(currentState)) {
+			if (
+				state.activeSessionId !== currentState.activeSessionId &&
+				!this.isAgentFamilyReachable(currentState, state)
+			) {
+				continue;
+			}
+			const sessionId = state.runtime.session.sessionId;
+			if (sessionId) reachable.add(sessionId);
+		}
+		for (const passive of await this.listPassiveRlmSubagents()) {
+			try {
+				assertAgentFamilyReach(this.agentFamilyEntry(currentState), this.passiveAgentFamilyEntry(passive));
+			} catch (error) {
+				if (error instanceof Error && error.message === AGENT_FAMILY_REACH_ERROR) continue;
+				throw error;
+			}
+			reachable.add(passive.info.id);
+		}
+		// Saved session files are passive history, not agents: whatever the index
+		// currently holds from the sessions dir is searchable under family scope.
+		for (const path of this.historySearchFileMtimes.keys()) {
+			reachable.add(basename(path, ".jsonl"));
+		}
+		return reachable;
+	}
+
+	private getHistorySearchIndex(): Promise<HistorySearchIndex> {
+		if (!this.historySearchIndexPromise) {
+			this.historySearchIndexPromise = loadEmbeddingTable(join(this.agentDir, "cache")).then((embeddingTable) =>
+				createHistorySearchIndex(embeddingTable ? { embeddingTable } : undefined),
+			);
+		}
+		return this.historySearchIndexPromise;
+	}
+
+	private async refreshHistorySearchIndex(): Promise<HistorySearchIndex> {
+		const index = await this.getHistorySearchIndex();
+		this.indexResidentSessionsIntoHistorySearch(index);
+		await this.indexSavedSessionsIntoHistorySearch(index);
+		return index;
+	}
+
+	/** Re-index a resident session only when its message count changed; drop passivated ones. */
+	private indexResidentSessionsIntoHistorySearch(index: HistorySearchIndex): void {
+		for (const [activeSessionId, cached] of this.historySearchResidentCounts) {
+			if (this.sessions.has(activeSessionId)) continue;
+			index.removeSession(cached.sessionId);
+			this.historySearchResidentCounts.delete(activeSessionId);
+		}
+		for (const state of this.sessions.values()) {
+			const session = state.runtime.session;
+			const sessionId = session.sessionId;
+			if (!sessionId) continue;
+			const messageCount = session.messages.length;
+			const cached = this.historySearchResidentCounts.get(state.activeSessionId);
+			if (cached?.sessionId === sessionId && cached.messageCount === messageCount) continue;
+			index.addSession(
+				sessionId,
+				chunksFromMessages(session.messages, sessionId, session.sessionFile ?? "", session.sessionName),
+			);
+			this.historySearchResidentCounts.set(state.activeSessionId, { sessionId, messageCount });
+		}
+	}
+
+	private historySearchSessionsDir(): string {
+		const config = this.options.defaultSessionConfig;
+		return config.sessionDir ?? getSessionsDir(config.agentDir);
+	}
+
+	private async indexSavedSessionsIntoHistorySearch(index: HistorySearchIndex): Promise<void> {
+		const sessionsDir = this.historySearchSessionsDir();
+		let files: Dirent[];
+		try {
+			files = await readdir(sessionsDir, { withFileTypes: true });
+		} catch {
+			this.dropStaleHistorySearchFiles(index, new Set());
+			return;
+		}
+		const residentSessionIds = new Set(
+			[...this.historySearchResidentCounts.values()].map((cached) => cached.sessionId),
+		);
+		const seen = new Set<string>();
+		for (const file of files) {
+			if (!file.isFile() || !file.name.endsWith(".jsonl")) continue;
+			const path = join(sessionsDir, file.name);
+			seen.add(path);
+			let stats: Awaited<ReturnType<typeof stat>>;
+			try {
+				stats = await stat(path);
+			} catch {
+				continue;
+			}
+			if (stats.size > HISTORY_SEARCH_MAX_SESSION_FILE_BYTES) continue;
+			const fingerprint = { mtimeMs: stats.mtimeMs, size: stats.size };
+			const cached = this.historySearchFileMtimes.get(path);
+			if (cached?.mtimeMs === fingerprint.mtimeMs && cached.size === fingerprint.size) continue;
+			const sessionId = basename(file.name, ".jsonl");
+			if (residentSessionIds.has(sessionId)) {
+				// The resident runtime already mirrors this session into the index.
+				this.historySearchFileMtimes.set(path, fingerprint);
+				continue;
+			}
+			try {
+				const entries = await loadEntriesFromFileAsync(path);
+				index.addSession(sessionId, historySearchChunksFromEntries(entries, sessionId, path));
+				this.historySearchFileMtimes.set(path, fingerprint);
+			} catch {
+				// A malformed session file must not break search; keep prior indexing.
+			}
+		}
+		this.dropStaleHistorySearchFiles(index, seen);
+	}
+
+	private dropStaleHistorySearchFiles(index: HistorySearchIndex, seen: Set<string>): void {
+		const residentSessionIds = new Set(
+			[...this.historySearchResidentCounts.values()].map((cached) => cached.sessionId),
+		);
+		for (const path of [...this.historySearchFileMtimes.keys()]) {
+			if (seen.has(path)) continue;
+			const sessionId = basename(path, ".jsonl");
+			if (!residentSessionIds.has(sessionId)) {
+				index.removeSession(sessionId);
+			}
+			this.historySearchFileMtimes.delete(path);
+		}
 	}
 
 	private handleConnection(socket: Socket): void {
@@ -4457,6 +4748,20 @@ export class AgentDaemon {
 				return success(command.id, "get_available_models", {
 					models: await state.runtime.session.modelRegistry.refreshAvailableModels(),
 				});
+			}
+
+			case "search_history": {
+				const state = this.getSessionState(command.activeSessionId);
+				return success(
+					command.id,
+					"search_history",
+					await this.searchSessionHistory(state, {
+						query: command.query,
+						limit: command.limit,
+						scope: command.scope,
+						targets: command.targets,
+					}),
+				);
 			}
 
 			case "get_model_catalog": {

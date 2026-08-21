@@ -363,6 +363,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		rlmHeartbeatController: options.rlmHeartbeatController,
 		agentMessageController: options.agentMessageController,
 		agentObserveController: options.agentObserveController,
+		historySearchController: options.historySearchController,
 		extensionRunnerRef,
 		rlmDepth: options.rlmDepth,
 		rlmMaxDepth: options.rlmMaxDepth,

@@ -84,6 +84,18 @@ describe("daemon protocol helpers", () => {
 		expect(DAEMON_DEFAULT_SERVER_CAPABILITIES).toContain("model_catalog");
 	});
 
+	it("capability-gates the history search surface", () => {
+		// Revision 17 introduces search_history; the command is read-only and
+		// carries activeSessionId, so the supervisor falls through to the worker.
+		expect(DAEMON_COMMAND_COMPATIBILITY.search_history).toEqual({
+			minProtocol: 7,
+			capability: "history_search",
+		});
+		expect(DAEMON_DEFAULT_SERVER_CAPABILITIES).toContain("history_search");
+		expect(DAEMON_SCHEMA_REVISION).toBeGreaterThanOrEqual(17);
+		expect(isDaemonMutatingCommand({ type: "search_history" })).toBe(false);
+	});
+
 	it("capability- and schema-gates queued message mutation at its introducing revision", () => {
 		expect(DAEMON_COMMAND_COMPATIBILITY.mutate_queued_message).toEqual({
 			minProtocol: 7,

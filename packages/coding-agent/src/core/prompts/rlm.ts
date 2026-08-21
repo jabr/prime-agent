@@ -78,6 +78,7 @@ export function buildRlmPrompt(options: RlmPromptOptions): string {
 	const installedSkills = options.installedSkills ?? [];
 	const hasAgentMessage = installedSkills.includes("agent_message");
 	const hasAgentObserve = installedSkills.includes("agent_observe");
+	const hasHistorySearch = installedSkills.includes("history_search");
 	const allowRecursion = options.allowRecursion ?? true;
 	const depth = options.depth ?? 0;
 	const activeTools = options.activeTools ?? [];
@@ -166,6 +167,11 @@ export function buildRlmPrompt(options: RlmPromptOptions): string {
 		} else {
 			parts.push("Inspect files a child wrote when you need to collect its work without an observation capability.");
 		}
+		if (hasHistorySearch) {
+			parts.push(
+				"Use `history_search` to locate prior context in your own or family transcripts instead of re-reading raw session files.",
+			);
+		}
 		parts.push(
 			"Spawn independent children in separate calls and end your turn instead of awaiting completion. Multiple replies may arrive over multiple turns. Delete a direct child explicitly with `await rlm.delete_subagent(child)` when it is no longer needed.",
 		);
@@ -193,7 +199,12 @@ export function buildRlmPrompt(options: RlmPromptOptions): string {
  * harness-state block.
  */
 export function buildSubagentGuidance(
-	options: { includeRefineExamples?: boolean; hasAgentMessage?: boolean; hasAgentObserve?: boolean } = {},
+	options: {
+		includeRefineExamples?: boolean;
+		hasAgentMessage?: boolean;
+		hasAgentObserve?: boolean;
+		hasHistorySearch?: boolean;
+	} = {},
 ): string {
 	const lines = [
 		"# Delegating to sub-agents",
@@ -208,6 +219,9 @@ export function buildSubagentGuidance(
 	lines.push("Use `await rlm.list_subagents()` after kernel restart or compaction.");
 	if (options.hasAgentObserve) {
 		lines.push("Use `agent_observe` for bounded transcript inspection.");
+	}
+	if (options.hasHistorySearch) {
+		lines.push("Use `history_search` for read-only lookup of prior context across family sessions.");
 	}
 	lines.push(
 		"Have children write files and read those files for fan-in.",

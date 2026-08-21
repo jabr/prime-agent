@@ -66,6 +66,9 @@ describe("ExtensionRunner", () => {
 		setModel: async () => false,
 		getThinkingLevel: () => "off",
 		setThinkingLevel: () => {},
+		searchHistory: async () => {
+			throw new Error("not implemented");
+		},
 	};
 
 	const extensionContextActions: ExtensionContextActions = {
